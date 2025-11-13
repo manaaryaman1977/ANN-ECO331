@@ -1,0 +1,211 @@
+# Colab-ready: ANN forecasts for CPI / Core-CPI / PCE / Core-PCE (2014)
+# Make sure your uploaded CSV files are present in the Colab working directory.
+
+import os
+import glob
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.neural_network import MLPRegressor
+from sklearn.metrics import mean_squared_error, r2_score
+import warnings
+warnings.filterwarnings('ignore')
+
+# -------------------------
+# Helper: load a CSV into a monthly pd.Series
+# -------------------------
+def load_series_from_csv_guess(path, value_col_guesses=None):
+    """
+    Try to load a CSV and return a monthly pd.Series (resampled to MS).
+    If value_col_guesses provided, it will look for those column names (case-insensitive).
+    """
+    df = pd.read_csv(path)
+    # normalize column names
+    df.columns = [c.upper() for c in df.columns]
+    # detect date column
+    date_col = None
+    for cand in ['OBSERVATION_DATE','DATE','TIME','YEAR_MONTH','MONTH']:
+        if cand in df.columns:
+            date_col = cand
+            break
+    if date_col is None:
+        # fallback: first column that looks like dates
+        for c in df.columns:
+            try:
+                pd.to_datetime(df[c].iloc[:5], errors='raise')
+                date_col = c
+                break
+            except Exception:
+                continue
+    if date_col is None:
+        raise ValueError(f"Couldn't find a date column in {path}. Columns: {df.columns.tolist()}")
+    # detect value column
+    val_col = None
+    if value_col_guesses:
+        for g in value_col_guesses:
+            if g.upper() in df.columns:
+                val_col = g.upper()
+                break
+    if val_col is None:
+        # fallback: choose the first numeric column other than date
+        for c in df.columns:
+            if c == date_col:
+                continue
+            if pd.api.types.is_numeric_dtype(df[c]):
+                val_col = c
+                break
+    if val_col is None:
+        raise ValueError(f"Couldn't find a value column in {path}. Columns: {df.columns.tolist()}")
+    s = pd.Series(pd.to_numeric(df[val_col], errors='coerce').values,
+                  index=pd.to_datetime(df[date_col], errors='coerce'),
+                  name=val_col).dropna().sort_index()
+    # monthly start frequency (align with paper)
+    s = s.resample('MS').mean()
+    # restrict to paper range
+    s = s.loc['1984-01-01':'2014-12-01']
+    return s
+
+# -------------------------
+# Find CSV files (flexible)
+# -------------------------
+# expected codes (paper): CPIAUCSL, USACPICORMINMEI, PCE, DPCERL1M225NBEA
+
+# Initialize files dictionary by searching in common Colab upload directory and other potential locations
+files = {}
+
+# Search for CSV files in the /content/ directory (common for Colab uploads)
+for f in glob.glob("/content/*.csv"):
+    files[os.path.basename(f).upper()] = f
+
+# Also search in the current directory and subdirectories, updating the dictionary
+# (Existing keys will be overwritten, but for unique filenames, new entries will be added)
+for f in glob.glob("*.csv"):
+    files[os.path.basename(f).upper()] = f
+for f in glob.glob("**/*.csv", recursive=True): # Recursive search for subdirectories like 'sample_data'
+    files[os.path.basename(f).upper()] = f
+
+# You can override filenames here if needed, e.g.:
+# files_map = {
+#   'CPIAUCSL': '/content/CPIAUCSL.csv',
+#   'USACPICORMINMEI': '/content/USACPICORMINMEI.csv',
+#   'PCE': '/content/PCE.csv',
+#   'DPCERL1M225NBEA': '/content/DPCERL1M225NBEA.csv'
+# }
+
+# Try to auto-detect four required files (loose matching)
+def find_file_by_keyword(key):
+    key = key.upper()
+    for fn_upper, path in files.items():
+        if key in fn_upper:
+            return path
+    return None
+
+path_cpi = find_file_by_keyword('CPIAUCSL') or find_file_by_keyword('CPI')
+path_core = find_file_by_keyword('USACPICORMINMEI') or find_file_by_keyword('CORE') or find_file_by_keyword('USACPICOR')
+path_pce = find_file_by_keyword('PCE') or find_file_by_keyword('PCED')
+path_dpce = find_file_by_keyword('DPCERL1M225NBEA') or find_file_by_keyword('DPCERL')
+
+print("Detected files (may be None):")
+print("CPI:", path_cpi)
+print("Core-CPI:", path_core)
+print("PCE:", path_pce)
+print("Core-PCE (DPCER...):", path_dpce)
+
+if not (path_cpi and path_core and path_pce and path_dpce):
+    raise FileNotFoundError("Couldn't auto-detect all required CSV files. "
+                            "Upload CPIAUCSL.csv, USACPICORMINMEI.csv, PCE.csv, DPCERL1M225NBEA.csv "
+                            "or adjust the detection heuristics in the script.")
+
+# -------------------------
+# Load series
+# -------------------------
+cpi_s = load_series_from_csv_guess(path_cpi, ['CPIAUCSL'])
+core_s = load_series_from_csv_guess(path_core, ['USACPICORMINMEI'])
+pce_s = load_series_from_csv_guess(path_pce, ['PCE'])
+dpce_s = load_series_from_csv_guess(path_dpce, ['DPCERL1M225NBEA'])
+
+# Combine and compute inflation series (YoY %)
+raw_df = pd.concat([cpi_s.rename('CPIAUCSL'),
+                    core_s.rename('USACPICORMINMEI'),
+                    pce_s.rename('PCE'),
+                    dpce_s.rename('DPCERL1M225NBEA')], axis=1)
+
+infl = pd.DataFrame({
+    'INF_CPI': 100*(raw_df['CPIAUCSL']/raw_df['CPIAUCSL'].shift(12)-1),
+    'INF_CORECPI': 100*(raw_df['USACPICORMINMEI']/raw_df['USACPICORMINMEI'].shift(12)-1),
+    'INF_PCE': 100*(raw_df['PCE']/raw_df['PCE'].shift(12)-1),
+    'INF_COREPCE': raw_df['DPCERL1M225NBEA']*12
+}).dropna()
+
+# -------------------------
+# Construct lagged features (univariate lags only) - matches earlier approach
+# -------------------------
+def make_lagged_target(y, lags=12, h=1):
+    y = y.asfreq('MS').dropna()
+    X, tgt, idx = [], [], []
+    vals, dates = y.values, y.index
+    for i in range(lags, len(vals)-h+1):
+        X.append(vals[i-lags:i])
+        tgt.append(vals[i+h-1])
+        idx.append(dates[i+h-1])
+    return np.array(X), np.array(tgt), pd.DatetimeIndex(idx)
+
+def train_test_split_2014(y):
+    X, t, idx = make_lagged_target(y, lags=12, h=1)
+    mask_2014 = (idx.year == 2014)
+    X_tr, y_tr = X[~mask_2014], t[~mask_2014]
+    X_te, y_te, idx_te = X[mask_2014], t[mask_2014], idx[mask_2014]
+    return X_tr, y_tr, X_te, y_te, idx_te
+
+# -------------------------
+# ANN training & evaluation loop
+# -------------------------
+results = []
+for target in ['INF_CPI', 'INF_CORECPI', 'INF_PCE', 'INF_COREPCE']:
+    y = infl[target].copy()
+    X_tr, y_tr, X_te, y_te, idx_te = train_test_split_2014(y)
+    if len(X_te) == 0:
+        raise ValueError(f"No 2014 test rows for {target} (check your data).")
+
+    # Pipeline with scaler + MLPRegressor (match paper: 1 hidden layer, 3 neurons)
+    ann = Pipeline([
+        ('scaler', StandardScaler()),
+        ('mlp', MLPRegressor(
+            hidden_layer_sizes=(3,),
+            activation='tanh',       # tanh ~ paper's nonlinearity
+            solver='sgd',            # to allow momentum parameter
+            learning_rate_init=0.3,  # high learning rate as in paper
+            momentum=0.2,
+            max_iter=5000,
+            tol=1e-6,
+            random_state=42,
+            n_iter_no_change=200
+        ))
+    ])
+
+    ann.fit(X_tr, y_tr)
+    y_pred = ann.predict(X_te)
+
+    rmse = np.sqrt(mean_squared_error(y_te, y_pred))
+    r2 = r2_score(y_te, y_pred)
+    results.append((target, rmse, r2))
+
+    # Plot actual vs prediction for 2014
+    plt.figure(figsize=(9,4.5))
+    plt.plot(idx_te, y_te, marker='o', label='Actual (2014)', linewidth=2, color='black')
+    plt.plot(idx_te, y_pred, marker='s', label='ANN Prediction', linewidth=1.8, color='tab:blue')
+    plt.title(f'{target} — Actual vs ANN Predicted (2014)')
+    plt.ylabel('Inflation Rate (% YoY)')
+    plt.xlabel('Month (2014)')
+    plt.grid(alpha=0.25)
+    plt.legend()
+    plt.xticks(idx_te, [d.strftime('%b') for d in idx_te], rotation=45)
+    plt.tight_layout()
+    plt.show()
+
+# Summary table
+res_df = pd.DataFrame(results, columns=['Inflation Measure','RMSE','R2'])
+print('\nANN Forecasting results (2014 test year):\n')
+print(res_df.to_string(index=False, float_format='%.4f'))
